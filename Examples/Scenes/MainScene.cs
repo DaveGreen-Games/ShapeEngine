@@ -49,6 +49,7 @@ namespace Examples.Scenes
             examples.Add(new XmlDataExample());
             examples.Add(new JsonDataExample());
             examples.Add(new StatsSystemExample());
+            examples.Add(new AudioExample());
             
             examples.Add(new InputExample());
             examples.Add(new CameraExample());
@@ -188,6 +189,7 @@ namespace Examples.Scenes
             buttonContainer.Update(time.Delta, ui.MousePos);
             navigator.Update(time.Delta);
         }
+
         protected override void OnDrawUI(ScreenInfo ui)
         {
             var source = textureSurface.Rect.ScaleSize(new Vector2(1f, 0.22f), AnchorPoint.TopCenter);

@@ -1,70 +1,45 @@
-﻿using Raylib_cs;
-using ShapeEngine.Screen;
-using System.Numerics;
+﻿using System.Numerics;
+using Raylib_cs;
 using ShapeEngine.Core;
-using ShapeEngine.StaticLib;
 using ShapeEngine.Geometry.RectDef;
+using ShapeEngine.Screen;
 
 namespace ShapeEngine.Audio;
 
-    
 /// <summary>
-/// Central manager for all audio operations in the engine, including initialization, playback, spatial audio,
-/// bus and playlist management, and resource cleanup.
-/// Provides a high-level API for controlling sound effects,
-/// music, and audio buses, as well as advanced features like spatialization and sound blocking.
+/// Central manager for all audio operations in the engine, including playback, spatial audio,
+/// hierarchical bus routing, playlists, and resource cleanup.
 /// </summary>
-public class AudioDevice
+public class AudioDevice : IDisposable
 {
-    #region Members
-
-    /// <summary>
-    /// Tracks whether the audio device has been initialized to prevent redundant initialization.
-    /// </summary>
     private static bool initialized;
-    
+
+    private readonly HashSet<AudioBus> ownedBuses = new();
+    private readonly List<SfxHandle> sfxHandles = new();
+    private readonly List<MusicTrack> musicTracks = new();
+    private readonly List<Playlist> playlists = new();
+    private readonly List<OneShotSfx> oneShots = new();
+
+    private Rect cameraRect;
+    private Vector2 listenerPosition;
+
     /// <summary>
-    /// Provides unique, incrementing IDs for audio resources managed by this device.
+    /// The root bus that all other buses are usually parented to. Its volume affects every routed source.
     /// </summary>
-    public readonly IdCounter IdCounter = new();
+    public AudioBus Master { get; }
 
     /// <summary>
-    /// Occurs when a playlist is started via this audio device.
-    /// </summary>
-    public event Action<string>? PlaylistStarted;
-
-    /// <summary>
-    /// Occurs when a new song begins playing in the current playlist.
-    /// </summary>
-    public event Action<string, string>? PlaylistSongStarted;
-
-    /// <summary>
-    /// The unique ID of the master audio bus, which all other buses and audio sources can be routed through.
-    /// </summary>
-    public static readonly uint BUS_MASTER = ShapeID.NextID;
-
-    private readonly Dictionary<uint, Bus> buses = new();
-    private readonly Dictionary<uint, SFX> sounds = new();
-    private readonly Dictionary<uint, SFXLoop> loops = new();
-    private readonly Dictionary<uint, Song> songs = new();
-    
-    private Playlist? currentPlaylist;
-    private readonly Dictionary<uint, Playlist> playlists = new();
-    private readonly Dictionary<uint, float> soundBlockers = new();
-
-    /// <summary>
-    /// Optional override for the spatial audio listener target. If set, spatial sounds will be centered on this object.
+    /// Optional override for the spatial audio listener position. If set, spatial sounds are centered on this object's position.
     /// </summary>
     public GameObject? SpatialTargetOverride { get; set; }
 
-    private Rect cameraRect;
-
-    #endregion
-    
-    #region Constructors
+    /// <summary>
+    /// Indicates whether this device has been closed.
+    /// </summary>
+    public bool IsClosed { get; private set; }
 
     /// <summary>
-    /// Initializes a new <see cref="AudioDevice"/> instance, setting up the master bus and initializing the audio system if needed.
+    /// Initializes a new <see cref="AudioDevice"/>, initializing the audio system if needed and creating the master bus.
     /// </summary>
     public AudioDevice()
     {
@@ -73,911 +48,264 @@ public class AudioDevice
             Raylib.InitAudioDevice();
             initialized = true;
         }
-        BusAdd(BUS_MASTER, 1f);
+
+        Master = new AudioBus("Master", null, 1f, true);
+        ownedBuses.Add(Master);
     }
 
     /// <summary>
-    /// Initializes a new <see cref="AudioDevice"/> instance, setting up the master bus and any additional buses provided.
-    /// Initializes the audio system if needed.
+    /// Updates the audio device, including music streams, playlists, spatial sounds, and one-shot cleanup.
+    /// Should be called once per frame.
     /// </summary>
-    /// <param name="busIds">An array of bus IDs to create and add to the device.</param>
-    public AudioDevice(params uint[] busIds)
+    /// <param name="dt">Elapsed time in seconds since the last update.</param>
+    /// <param name="camera">The current camera, used for spatial audio listener calculations.</param>
+    public void Update(float dt, ShapeCamera camera)
     {
-        if (!initialized)
+        if (IsClosed) return;
+
+        cameraRect = camera.Area;
+        if (SpatialTargetOverride != null && SpatialTargetOverride.IsDead) SpatialTargetOverride = null;
+
+        listenerPosition = SpatialTargetOverride == null
+            ? cameraRect.Center
+            : SpatialTargetOverride.Transform.Position;
+
+        for (int i = 0; i < musicTracks.Count; i++)
         {
-            Raylib.InitAudioDevice();
-            initialized = true;
+            musicTracks[i].UpdateStream();
         }
-        BusAdd(BUS_MASTER, 1f);
-        foreach (var id in busIds)
+
+        for (int i = 0; i < playlists.Count; i++)
         {
-            BusAdd(id, 1f);
+            playlists[i].Update();
+        }
+
+        for (int i = 0; i < sfxHandles.Count; i++)
+        {
+            sfxHandles[i].Update(dt, listenerPosition);
+        }
+
+        for (int i = oneShots.Count - 1; i >= 0; i--)
+        {
+            if (oneShots[i].IsPlaying()) continue;
+            oneShots[i].Cleanup();
+            oneShots.RemoveAt(i);
         }
     }
-    #endregion
-    
-    #region Public
 
     /// <summary>
-    /// Shuts down the audio device, releasing all resources, stopping all playback, and closing the underlying audio system.
+    /// Stops and disposes all playlists, music tracks, sound handles, and one-shot sounds managed by this device.
+    /// The audio device and its buses remain open and can be reused.
+    /// </summary>
+    public void CloseAll()
+    {
+        if (IsClosed) return;
+
+        Master.StopAll();
+
+        while (playlists.Count > 0)
+        {
+            playlists[^1].Dispose();
+        }
+
+        while (musicTracks.Count > 0)
+        {
+            musicTracks[^1].Dispose();
+        }
+
+        while (sfxHandles.Count > 0)
+        {
+            sfxHandles[^1].Dispose();
+        }
+
+        for (int i = 0; i < oneShots.Count; i++)
+        {
+            oneShots[i].Cleanup();
+        }
+        oneShots.Clear();
+    }
+
+    /// <summary>
+    /// Stops playback, disposes all managed sources and playlists, and closes the underlying audio system.
     /// </summary>
     public void Close()
     {
-        //StopBus
-        currentPlaylist = null;
-        foreach (var playlist in playlists.Values)
-        {
-            playlist.Close();
-        }
-        buses.Clear();
-        playlists.Clear();
-        soundBlockers.Clear();
+        if (IsClosed) return;
+
+        CloseAll();
+        ownedBuses.Clear();
+
         Raylib.CloseAudioDevice();
+        initialized = false;
+        IsClosed = true;
     }
 
-    /// <summary>
-    /// Updates the state of the audio device, including spatial audio calculations, playlist progression,
-    /// and sound blocker timers. Should be called once per frame.
-    /// </summary>
-    /// <param name="dt">Elapsed time in seconds since the last update.</param>
-    /// <param name="camera">The current camera, used for spatial audio calculations.</param>
-    public void Update(float dt, ShapeCamera camera)
-    {
-        cameraRect = camera.Area;
-        if (currentPlaylist != null) currentPlaylist.Update(dt);
+    /// <inheritdoc/>
+    public void Dispose() => Close();
 
-        if (SpatialTargetOverride != null && SpatialTargetOverride.IsDead) SpatialTargetOverride = null;
-
-        foreach (var key in soundBlockers.Keys)
-        {
-            if (soundBlockers[key] <= 0f) continue;
-            soundBlockers[key] -= dt;
-            if (soundBlockers[key] <= 0f)
-            {
-                soundBlockers[key] = 0f;
-            }
-        }
-
-        foreach(var loop in loops.Values)
-        {
-            Vector2 center;
-            if (SpatialTargetOverride == null) center = cameraRect.Center;
-            else center = SpatialTargetOverride.Transform.Position;
-            
-            loop.Update(dt, center);
-        }
-    }
-    
-    #endregion
-
-    #region Playlist
-
-    /// <summary>
-    /// Handles a playlist's request for the next song by delivering the corresponding <see cref="Song"/> instance.
-    /// </summary>
-    /// <param name="id">The song ID requested.</param>
-    /// <param name="playlist">The playlist requesting the song.</param>
-    private void OnPlaylistRequestSong(uint id, Playlist playlist)
-    {
-        if (songs.ContainsKey(id)) playlist.DeliverNextSong(songs[id]);
-    }
-
-    /// <summary>
-    /// Invokes the <see cref="PlaylistSongStarted"/> event when a new song starts in a playlist.
-    /// </summary>
-    /// <param name="songName">The name of the song that started.</param>
-    /// <param name="playlistName">The name of the playlist.</param>
-    private void OnPlaylistSongStarted(string songName, string playlistName)
-    {
-        PlaylistSongStarted?.Invoke(songName, playlistName);
-    }
-    
-    /// <summary>
-    /// Adds a new playlist with a specific ID and a set of song IDs.
-    /// </summary>
-    /// <param name="id">The unique ID for the playlist.</param>
-    /// <param name="displayName">The display name for the playlist.</param>
-    /// <param name="songIDs">IDs of songs to include in the playlist.</param>
-    /// <returns>True if the playlist was added; false if the ID already exists.</returns>
-    public bool PlaylistAdd(uint id, string displayName, params uint[] songIDs)
-    {
-        if (playlists.ContainsKey(id)) return false;
-        IdCounter.AdvanceTo(id);
-        Playlist playlist = new(id, displayName, songIDs.ToHashSet());
-        playlist.RequestNextSong += OnPlaylistRequestSong;
-        playlist.SongStarted += OnPlaylistSongStarted;
-        playlists.Add(id, playlist);
-        return true;
-    }
-
-    /// <summary>
-    /// Adds a new playlist and returns its generated unique ID.
-    /// </summary>
-    /// <param name="displayName">The display name for the playlist.</param>
-    /// <param name="songIDs">IDs of songs to include in the playlist.</param>
-    /// <returns>The generated playlist ID.</returns>
-    public uint PlaylistAdd(string displayName, params uint[] songIDs)
-    {
-        var id = IdCounter.NextId;
-        if (playlists.ContainsKey(id))
-        {
-            var maxId = playlists.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        
-        Playlist playlist = new(id, displayName, songIDs.ToHashSet());
-        playlist.RequestNextSong += OnPlaylistRequestSong;
-        playlist.SongStarted += OnPlaylistSongStarted;
-        playlists.Add(id, playlist);
-        return id;
-    }
-    
-    /// <summary>
-    /// Starts playback of the current playlist, if one is selected.
-    /// Triggers the <see cref="PlaylistStarted"/> event.
-    /// </summary>
-    /// <returns>True if a playlist was started; otherwise, false.</returns>
-    public bool PlaylistStart()
-    {
-        if (currentPlaylist == null) return false;
-        currentPlaylist.Start();
-        PlaylistStarted?.Invoke(currentPlaylist.DisplayName);
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Stops playback of the current playlist, if one is selected.
-    /// </summary>
-    /// <returns>True if a playlist was stopped; otherwise, false.</returns>
-    public bool PlaylistStop()
-    {
-        if (currentPlaylist == null) return false;
-        currentPlaylist.Stop();
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Pauses playback of the current playlist, if one is selected.
-    /// </summary>
-    /// <returns>True if a playlist was paused; otherwise, false.</returns>
-    public bool PlaylistPause()
-    {
-        if (currentPlaylist == null) return false;
-        currentPlaylist.Pause();
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Resumes playback of the current playlist, if one is selected.
-    /// </summary>
-    /// <returns>True if a playlist was resumed; otherwise, false.</returns>
-    public bool PlaylistResume()
-    {
-        if (currentPlaylist == null) return false;
-        currentPlaylist.Resume();
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Switches playback to a different playlist by ID, stopping the current playlist if necessary.
-    /// Triggers the <see cref="PlaylistStarted"/> event.
-    /// </summary>
-    /// <param name="id">The ID of the playlist to switch to.</param>
-    /// <returns>True if the switch was successful; otherwise, false.</returns>
-    public bool PlaylistSwitch(uint id)
-    {
-        if (!playlists.ContainsKey(id)) return false;
-        
-        if(currentPlaylist == null) currentPlaylist = playlists[id];
-        else
-        {
-            currentPlaylist.Stop();
-            currentPlaylist = playlists[id];
-        }
-        currentPlaylist.Start();
-        PlaylistStarted?.Invoke(currentPlaylist.DisplayName);
-        return true;
-    }
-
-    /// <summary>
-    /// Gets the display name of the current playlist, or an empty string if none is selected.
-    /// </summary>
-    public string PlaylistGetName() { return currentPlaylist != null ? currentPlaylist.DisplayName : ""; }
-
-    /// <summary>
-    /// Gets the display name of the current song in the playlist, or an empty string if none is playing.
-    /// </summary>
-    public string PlaylistGetSongName()
-    {
-        if (currentPlaylist == null) return "";
-        if (currentPlaylist.CurrentSong == null) return "";
-        return currentPlaylist.CurrentSong.DisplayName;
-    }
-
-    /// <summary>
-    /// Gets the playback progress of the current song in the playlist as a percentage (0.0 to 1.0).
-    /// Returns -1 if no playlist or song is active.
-    /// </summary>
-    public float PlaylistGetSongPercentage()
-    {
-        if (currentPlaylist == null) return -1f;
-        if (currentPlaylist.CurrentSong == null) return -1f;
-        return currentPlaylist.CurrentSong.GetPercentage();
-    }
-    #endregion
-    
     #region Bus
 
     /// <summary>
-    /// Adds a new audio bus with a specific ID and initial volume.
+    /// Creates a new bus parented to the specified parent bus (or <see cref="Master"/> by default).
     /// </summary>
-    /// <param name="busId">The unique bus ID.</param>
-    /// <param name="volume">Initial volume for the bus (0.0 to 1.0).</param>
-    /// <returns>True if the bus was added; false if the ID already exists.</returns>
-    public bool BusAdd(uint busId, float volume)
+    /// <param name="name">The display name of the bus.</param>
+    /// <param name="parent">The parent bus. Defaults to <see cref="Master"/>.</param>
+    /// <param name="volume">The initial local volume of the bus (0.0 to 1.0).</param>
+    /// <returns>The created <see cref="AudioBus"/>.</returns>
+    public AudioBus CreateBus(string name, AudioBus? parent = null, float volume = 1f)
     {
-        if (buses.ContainsKey(busId)) return false;
-        var bus = new Bus(busId, volume);
-        buses.Add(busId, bus);
-        return true;
-    }
-
-    /// <summary>
-    /// Adds a new audio bus and returns its generated unique ID.
-    /// </summary>
-    /// <param name="volume">Initial volume for the bus (default: 1.0).</param>
-    /// <returns>The generated bus ID.</returns>
-    public uint BusAdd(float volume = 1f)
-    {
-        var id = IdCounter.NextId;
-        if (buses.ContainsKey(id))
+        ThrowIfClosed();
+        parent ??= Master;
+        if (!ownedBuses.Contains(parent))
         {
-            var maxId = buses.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
+            throw new ArgumentException("The parent bus does not belong to this AudioDevice.", nameof(parent));
         }
-        var bus = new Bus(id, volume);
-        buses.Add(id, bus);
-        return id;
+
+        var bus = new AudioBus(name, parent, volume);
+        ownedBuses.Add(bus);
+        return bus;
     }
 
-    /// <summary>
-    /// Sets the volume of a specific bus.
-    /// </summary>
-    /// <param name="busId">The bus ID.</param>
-    /// <param name="volume">The new volume (0.0 to 1.0).</param>
-    /// <returns>True if the volume was set; otherwise, false.</returns>
-    public bool BusSetVolume(uint busId, float volume)
-    {
-        if (!buses.TryGetValue(busId, out var bus)) return false;
-        volume = ShapeMath.Clamp(volume, 0.0f, 1.0f);
-        bus.Volume = volume;
-        
-        return true;
-
-    }
-
-    /// <summary>
-    /// Adjusts the volume of a specific bus by a given amount.
-    /// </summary>
-    /// <param name="busId">The bus ID.</param>
-    /// <param name="amount">The amount to change the volume by (can be negative).</param>
-    /// <returns>True if the volume was changed; otherwise, false.</returns>
-    public bool BusChangeVolume(uint busId, float amount)
-    {
-        if (!buses.TryGetValue(busId, out var bus)) return false;
-        float newVolume = ShapeMath.Clamp(bus.Volume + amount, 0.0f, 1.0f);
-        buses[busId].Volume = newVolume;
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Gets the current volume of a specific bus.
-    /// </summary>
-    /// <param name="busId">The bus ID.</param>
-    /// <returns>The bus volume (0.0 to 1.0), or 1.0 if the bus does not exist.</returns>
-    public float BusGetVolume(uint busId)
-    {
-        if (!buses.TryGetValue(busId, out var bus)) return 1.0f;
-        return bus.Volume;
-    }
-
-    /// <summary>
-    /// Stops all audio routed through a specific bus.
-    /// </summary>
-    /// <param name="busId">The bus ID.</param>
-    /// <returns>True if the bus was found and stopped; otherwise, false.</returns>
-    public bool BusStop(uint busId)
-    {
-        if (!buses.TryGetValue(busId, out var bus)) return false;
-        bus.Stop();
-        
-        return true;
-    }
     #endregion
 
     #region Sound
 
     /// <summary>
-    /// Adds a new sound effect (SFX) to a specific bus and returns its generated unique ID.
+    /// Plays a one-shot sound effect immediately without requiring registration or an ID.
+    /// The sound is routed through the specified bus (or <see cref="Master"/> by default).
     /// </summary>
-    /// <param name="sound">The sound resource to add.</param>
-    /// <param name="busId">The bus ID to assign the SFX to.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>The generated SFX ID.</returns>
-    public uint SFXAdd(Sound sound, uint busId, float volume = 0.5f, float pitch = 1.0f)
+    public bool PlaySfx(Sound sound, float volume = 1f, float pitch = 1f, AudioBus? bus = null)
     {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        var sfx = new SFX(id, sound, b.ToArray(), volume, pitch);
-
-        sounds.Add(id, sfx);
-
-        return id;
-    }
-
-    /// <summary>
-    /// Adds a new sound effect (SFX) to multiple buses and returns its generated unique ID.
-    /// </summary>
-    /// <param name="sound">The sound resource to add.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the SFX to.</param>
-    /// <returns>The generated SFX ID.</returns>
-    public uint SFXAdd(Sound sound, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        foreach (uint busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-        var sfx = new SFX(id, sound, b.ToArray(), volume, pitch);
-
-        sounds.Add(id, sfx);
-
-        return id;
-    }
-
-    /// <summary>
-    /// Adds a new sound effect (SFX) with a specific ID to a bus.
-    /// </summary>
-    /// <param name="id">The unique SFX ID.</param>
-    /// <param name="sound">The sound resource to add.</param>
-    /// <param name="busId">The bus ID to assign the SFX to.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>True if the SFX was added; otherwise, false.</returns>
-    public bool SFXAdd(uint id, Sound sound, uint busId, float volume = 0.5f, float pitch = 1.0f)
-    {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        var sfx = new SFX(id, sound, b.ToArray(), volume, pitch);
-
-        sounds.Add(id, sfx);
-
+        ThrowIfClosed();
+        AudioBus target = ResolveBus(bus);
+        var oneShot = new OneShotSfx(target, sound, volume, pitch);
+        oneShot.Play();
+        oneShots.Add(oneShot);
         return true;
     }
 
     /// <summary>
-    /// Adds a new sound effect (SFX) with a specific ID to multiple buses.
+    /// Plays a one-shot spatial sound effect at a world position with distance attenuation.
+    /// Returns false without playing if the position is outside the maximum audible range.
     /// </summary>
-    /// <param name="id">The unique SFX ID.</param>
-    /// <param name="sound">The sound resource to add.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the SFX to.</param>
-    /// <returns>True if the SFX was added; otherwise, false.</returns>
-    public bool SFXAdd(uint id, Sound sound, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
+    public bool PlaySfx(Sound sound, Vector2 position, float minRange, float maxRange, float volume = 1f, float pitch = 1f, AudioBus? bus = null)
     {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        foreach (uint busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-        var sfx = new SFX(id, sound, b.ToArray(), volume, pitch);
+        ThrowIfClosed();
+        float spatialFactor = SfxHandle.CalculateSpatialFactor(listenerPosition, position, minRange, maxRange);
+        if (spatialFactor <= 0f) return false;
 
-        sounds.Add(id, sfx);
-
-        return true;
-    }
-    
-    /// <summary>
-    /// Adds a new looping sound effect (SFXLoop) to multiple buses and returns its generated unique ID.
-    /// </summary>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the loop to.</param>
-    /// <returns>The generated SFXLoop ID.</returns>
-    public uint SFXLoopAdd(Sound sound, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = new();
-        foreach (var busID in busIDs)
-        {
-            if (buses.ContainsKey(busID)) b.Add(buses[busID]);
-        }
-        SFXLoop loop = new SFXLoop(id, sound, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-        return id;
-    }
-
-    /// <summary>
-    /// Adds a new spatial looping sound effect (SFXLoop) to multiple buses and returns its generated unique ID.
-    /// </summary>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="minSpatialRange">Minimum distance for full volume.</param>
-    /// <param name="maxSpatialRange">Maximum distance for attenuation (beyond this, sound is inaudible).</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the loop to.</param>
-    /// <returns>The generated SFXLoop ID.</returns>
-    public uint SFXLoopAdd(Sound sound, float minSpatialRange, float maxSpatialRange, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = new();
-        foreach (var busID in busIDs)
-        {
-            if (buses.ContainsKey(busID)) b.Add(buses[busID]);
-        }
-        SFXLoop loop = new SFXLoop(id, sound, minSpatialRange, maxSpatialRange, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-        return id;
-    }
-
-    /// <summary>
-    /// Adds a new looping sound effect (SFXLoop) to a specific bus and returns its generated unique ID.
-    /// </summary>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="busId">The bus ID to assign the loop to.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>The generated SFXLoop ID.</returns>
-    public uint SFXLoopAdd(Sound sound, uint busId, float volume = 0.5f, float pitch = 1.0f)
-    {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        SFXLoop loop = new SFXLoop(id, sound, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
-        return id;
-    }
-    
-    /// <summary>
-    /// Adds a new spatial looping sound effect (SFXLoop) to a specific bus and returns its generated unique ID.
-    /// </summary>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="busId">The bus ID to assign the loop to.</param>
-    /// <param name="minSpatialRange">Minimum distance for full volume.</param>
-    /// <param name="maxSpatialRange">Maximum distance for attenuation (beyond this, sound is inaudible).</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>The generated SFXLoop ID.</returns>
-    public uint SFXLoopAdd(Sound sound, uint busId, float minSpatialRange, float maxSpatialRange, float volume, float pitch)
-    {
-        var id = IdCounter.NextId;
-        if (sounds.ContainsKey(id))
-        {
-            var maxId = sounds.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        SFXLoop loop = new SFXLoop(id, sound, minSpatialRange, maxSpatialRange, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
-        return id;
-    }
-
-    /// <summary>
-    /// Adds a new looping sound effect (SFXLoop) with a specific ID to a bus.
-    /// </summary>
-    /// <param name="id">The unique SFXLoop ID.</param>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="busId">The bus ID to assign the loop to.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>True if the SFXLoop was added; otherwise, false.</returns>
-    public bool SFXLoopAdd(uint id, Sound sound, uint busId, float volume = 0.5f, float pitch = 1.0f)
-    {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        SFXLoop loop = new SFXLoop(id, sound, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
+        AudioBus target = ResolveBus(bus);
+        var oneShot = new OneShotSfx(target, sound, volume * spatialFactor, pitch);
+        oneShot.Play();
+        oneShots.Add(oneShot);
         return true;
     }
 
     /// <summary>
-    /// Adds a new spatial looping sound effect (SFXLoop) with a specific ID to a bus.
+    /// Creates a controllable sound effect handle. Set <see cref="SfxHandle.Loop"/> to true for looping sounds.
     /// </summary>
-    /// <param name="id">The unique SFXLoop ID.</param>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="busId">The bus ID to assign the loop to.</param>
-    /// <param name="minSpatialRange">Minimum distance for full volume.</param>
-    /// <param name="maxSpatialRange">Maximum distance for attenuation (beyond this, sound is inaudible).</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>True if the SFXLoop was added; otherwise, false.</returns>
-    public bool SFXLoopAdd(uint id, Sound sound, uint busId, float minSpatialRange, float maxSpatialRange, float volume, float pitch)
+    public SfxHandle CreateSfx(Sound sound, AudioBus? bus = null, float volume = 1f, float pitch = 1f, bool loop = false)
     {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        SFXLoop loop = new SFXLoop(id, sound, minSpatialRange, maxSpatialRange, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
-        return true;
-    }
-    
-    /// <summary>
-    /// Adds a new looping sound effect (SFXLoop) with a specific ID to multiple buses.
-    /// </summary>
-    /// <param name="id">The unique SFXLoop ID.</param>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the loop to.</param>
-    /// <returns>True if the SFXLoop was added; otherwise, false.</returns>
-    public bool SFXLoopAdd(uint id, Sound sound, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        foreach (uint busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-        var loop = new SFXLoop(id, sound, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
-        return true;
+        ThrowIfClosed();
+        AudioBus target = ResolveBus(bus);
+        var handle = new SfxHandle(target, sound, volume, pitch, loop, 0f, 0f, false, listenerPosition, UnregisterSfx);
+        sfxHandles.Add(handle);
+        return handle;
     }
 
     /// <summary>
-    /// Adds a new spatial looping sound effect (SFXLoop) with a specific ID to multiple buses.
+    /// Creates a controllable spatial sound effect handle with distance attenuation.
     /// </summary>
-    /// <param name="id">The unique SFXLoop ID.</param>
-    /// <param name="sound">The sound resource to loop.</param>
-    /// <param name="minSpatialRange">Minimum distance for full volume.</param>
-    /// <param name="maxSpatialRange">Maximum distance for attenuation (beyond this, sound is inaudible).</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the loop to.</param>
-    /// <returns>True if the SFXLoop was added; otherwise, false.</returns>
-    public bool SFXLoopAdd(uint id, Sound sound, float minSpatialRange, float maxSpatialRange, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
+    public SfxHandle CreateSfx(Sound sound, float minRange, float maxRange, AudioBus? bus = null, float volume = 1f, float pitch = 1f, bool loop = false)
     {
-        if (sounds.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        foreach (var busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-        var loop = new SFXLoop(id, sound, minSpatialRange, maxSpatialRange, b.ToArray(), volume, pitch);
-
-        loops.Add(id, loop);
-
-        return true;
-    }
-    
-    /// <summary>
-    /// Adds a new song to a specific bus and returns its generated unique ID.
-    /// </summary>
-    /// <param name="song">The music resource to add.</param>
-    /// <param name="busId">The bus ID to assign the song to.</param>
-    /// <param name="displayName">The display name for the song.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>The generated song ID.</returns>
-    public uint SongAdd(Music song, uint busId, string displayName, float volume = 0.5f, float pitch = 1.0f)
-    {
-        var id = IdCounter.NextId;
-        if (songs.ContainsKey(id))
-        {
-            var maxId = songs.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-
-        var s = new Song(id, displayName, song, b.ToArray(), volume, pitch);
-
-        songs.Add(id, s);
-
-        return id;
+        ThrowIfClosed();
+        AudioBus target = ResolveBus(bus);
+        var handle = new SfxHandle(target, sound, volume, pitch, loop, minRange, maxRange, true, listenerPosition, UnregisterSfx);
+        sfxHandles.Add(handle);
+        return handle;
     }
 
-    /// <summary>
-    /// Adds a new song to multiple buses and returns its generated unique ID.
-    /// </summary>
-    /// <param name="song">The music resource to add.</param>
-    /// <param name="displayName">The display name for the song.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the song to.</param>
-    /// <returns>The generated song ID.</returns>
-    public uint SongAdd(Music song, string displayName, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        var id = IdCounter.NextId;
-        if (songs.ContainsKey(id))
-        {
-            var maxId = songs.Keys.Max();
-            IdCounter.AdvanceTo(maxId);
-            id = IdCounter.NextId;
-        }
-        List<Bus> b = [];
-        foreach (var busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-
-        var s = new Song(id, displayName, song, b.ToArray(), volume, pitch);
-
-        songs.Add(id, s);
-
-        return id;
-    }
-    
-    /// <summary>
-    /// Adds a new song with a specific ID to a bus.
-    /// </summary>
-    /// <param name="id">The unique song ID.</param>
-    /// <param name="song">The music resource to add.</param>
-    /// <param name="busId">The bus ID to assign the song to.</param>
-    /// <param name="displayName">The display name for the song.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <returns>True if the song was added; otherwise, false.</returns>
-    public bool SongAdd(uint id, Music song, uint busId, string displayName, float volume = 0.5f, float pitch = 1.0f)
-    {
-        if(songs.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-
-        var s = new Song(id, displayName, song, b.ToArray(), volume, pitch);
-
-        songs.Add(id, s);
-
-        return true;
-    }
-
-    /// <summary>
-    /// Adds a new song with a specific ID to multiple buses.
-    /// </summary>
-    /// <param name="id">The unique song ID.</param>
-    /// <param name="song">The music resource to add.</param>
-    /// <param name="displayName">The display name for the song.</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="busIDs">IDs of buses to assign the song to.</param>
-    /// <returns>True if the song was added; otherwise, false.</returns>
-    public bool SongAdd(uint id, Music song, string displayName, float volume = 0.5f, float pitch = 1.0f, params uint[] busIDs)
-    {
-        if(songs.ContainsKey(id)) return false;
-        List<Bus> b = [];
-        foreach (var busId in busIDs)
-        {
-            if (buses.TryGetValue(busId, out var bus)) b.Add(bus);
-        }
-
-        var s = new Song(id, displayName, song, b.ToArray(), volume, pitch);
-
-        songs.Add(id, s);
-
-        return true;
-    }
-    
-
-    /// <summary>
-    /// Plays a sound effect (SFX) by ID, with optional volume, pitch, and cooldown blocking.
-    /// </summary>
-    /// <param name="id">The SFX ID.</param>
-    /// <param name="volume">Playback volume multiplier (default: 1.0f).</param>
-    /// <param name="pitch">Playback pitch multiplier (default: 1.0f).</param>
-    /// <param name="blockDuration">Optional cooldown in seconds before this SFX can play again (default: 0f).</param>
-    /// <returns>True if the SFX was played; otherwise, false.</returns>
-    public bool SFXPlay(uint id, float volume = 1f, float pitch = 1f, float blockDuration = 0f)
-    {
-        if (!sounds.ContainsKey(id)) return false;
-        if (soundBlockers.ContainsKey(id) && soundBlockers[id] > 0f) return false;
-        if (blockDuration > 0f)
-        {
-            soundBlockers[id] = blockDuration;
-        }
-
-        sounds[id].Play(volume, pitch);
-        return true;
-    }
-
-    /// <summary>
-    /// Plays a sound effect (SFX) at a specific world position if inside the camera area.
-    /// </summary>
-    /// <param name="id">The SFX ID.</param>
-    /// <param name="pos">World position to play the sound at.</param>
-    /// <param name="volume">Playback volume multiplier (default: 1.0f).</param>
-    /// <param name="pitch">Playback pitch multiplier (default: 1.0f).</param>
-    /// <param name="blockDuration">Optional cooldown in seconds before this SFX can play again (default: 0f).</param>
-    /// <returns>True if the SFX was played; otherwise, false.</returns>
-    public bool SFXPlay(uint id, Vector2 pos, float volume = 1.0f, float pitch = 1.0f, float blockDuration = 0f)
-    {
-        if (!sounds.ContainsKey(id)) return false;
-        if (!Raylib.CheckCollisionPointRec(pos, cameraRect.Rectangle)) return false;
-
-        if (soundBlockers.ContainsKey(id) && soundBlockers[id] > 0f) return false;
-
-        if (blockDuration > 0f)
-        {
-            soundBlockers[id] = blockDuration;
-        }
-        sounds[id].Play(volume, pitch);
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Plays a sound effect (SFX) at a given position with spatial volume attenuation.
-    /// </summary>
-    /// <param name="id">The SFX ID.</param>
-    /// <param name="pos">World position to play the sound at.</param>
-    /// <param name="minRange">Minimum distance for full volume.</param>
-    /// <param name="maxRange">Maximum distance for attenuation (beyond this, sound is inaudible).</param>
-    /// <param name="volume">Base volume (default: 0.5f).</param>
-    /// <param name="pitch">Playback pitch (default: 1.0f).</param>
-    /// <param name="blockDuration">Optional cooldown in seconds before this SFX can play again.</param>
-    /// <returns>True if the SFX was played; otherwise, false.</returns>
-    public bool SFXPlay(uint id, Vector2 pos, float minRange, float maxRange, float volume, float pitch, float blockDuration)
-    {
-        if (!sounds.ContainsKey(id)) return false;
-        if (soundBlockers.ContainsKey(id) && soundBlockers[id] > 0f) return false;
-        
-
-        Vector2 center;
-        if (SpatialTargetOverride == null) center = cameraRect.Center;// GraphicsDevice.CAMERA.RawPos;
-        else center = SpatialTargetOverride.Transform.Position;
-
-        float disSq = (center - pos).LengthSquared();
-        
-        
-        if (minRange < 0f) minRange = 0f;
-        if (maxRange < 0f || maxRange <= minRange) maxRange = minRange + 1;
-        float minSquared = minRange * minRange;
-        float maxSquared = maxRange * maxRange;
-        if (disSq >= maxSquared) return false;
-
-        if (blockDuration > 0f)
-        {
-            soundBlockers[id] = blockDuration;
-        }
-
-        var spatialVolumeFactor = 1f;
-        if(disSq > minSquared)
-        {
-            spatialVolumeFactor = 1f - ShapeMath.LerpInverseFloat(minSquared, maxSquared, disSq);
-        }
-
-        sounds[id].Play(volume * spatialVolumeFactor, pitch);
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Plays a looping sound effect (SFXLoop) by ID, with optional volume, pitch, and cooldown blocking.
-    /// </summary>
-    /// <param name="id">The SFXLoop ID.</param>
-    /// <param name="volume">Playback volume multiplier (default: 1.0f).</param>
-    /// <param name="pitch">Playback pitch multiplier (default: 1.0f).</param>
-    /// <param name="blockDuration">Optional cooldown in seconds before this SFXLoop can play again (default: 0f).</param>
-    /// <returns>True if the SFXLoop was played; otherwise, false.</returns>
-    public bool SFXLoopPlay(uint id, float volume = 1f, float pitch = 1f, float blockDuration = 0f)
-    {
-        if (!loops.ContainsKey(id)) return false;
-        if (soundBlockers.ContainsKey(id) && soundBlockers[id] > 0f) return false;
-        if (blockDuration > 0f)
-        {
-            soundBlockers[id] = blockDuration;
-        }
-
-        loops[id].Play(volume, pitch);
-        
-        return true;
-    }
-
-    /// <summary>
-    /// Plays a looping sound effect (SFXLoop) at a specific world position.
-    /// </summary>
-    /// <param name="id">The SFXLoop ID.</param>
-    /// <param name="pos">World position to play the loop at.</param>
-    /// <param name="volume">Playback volume multiplier (default: 1.0f).</param>
-    /// <param name="pitch">Playback pitch multiplier (default: 1.0f).</param>
-    /// <param name="blockDuration">Optional cooldown in seconds before this SFXLoop can play again (default: 0f).</param>
-    /// <returns>True if the SFXLoop was played; otherwise, false.</returns>
-    public bool SFXLoopPlay(uint id, Vector2 pos, float volume = 1f, float pitch = 1f, float blockDuration = 0f)
-    {
-        if (!loops.ContainsKey(id)) return false;
-        if (soundBlockers.ContainsKey(id) && soundBlockers[id] > 0f) return false;
-        if (blockDuration > 0f)
-        {
-            soundBlockers[id] = blockDuration;
-        }
-        loops[id].SpatialPos = pos;
-        loops[id].Play(volume, pitch);
-        
-        return true;
-    }
-    
-    /// <summary>
-    /// Sets the spatial position of a looping sound effect (SFXLoop) by ID. (Deprecated)
-    /// </summary>
-    /// <param name="id">The SFXLoop ID.</param>
-    /// <param name="pos">The new spatial position.</param>
-    public void SFXLoopUpdateSpatialPos(uint id, Vector2 pos)
-    {
-        if(loops.TryGetValue(id, out var loop)) loop.SpatialPos = pos;
-    }
-
-    /// <summary>
-    /// Stops a looping sound effect (SFXLoop) by ID.
-    /// </summary>
-    /// <param name="id">The SFXLoop ID.</param>
-    /// <returns>True if the SFXLoop was stopped; otherwise, false.</returns>
-    public bool SFXLoopStop(uint id)
-    {
-        if (!loops.TryGetValue(id, out var loop)) return false;
-        loop.Stop();
-        
-        return true;
-    }
     #endregion
-    
+
+    #region Music
+
+    /// <summary>
+    /// Creates a music track managed by this device without starting playback.
+    /// </summary>
+    public MusicTrack CreateMusic(Music music, AudioBus? bus = null, string displayName = "", float volume = 1f, float pitch = 1f, bool loop = false)
+    {
+        ThrowIfClosed();
+        AudioBus target = ResolveBus(bus);
+        return CreateMusicInternal(music, target, displayName, volume, pitch, loop);
+    }
+
+    /// <summary>
+    /// Creates a music track and starts playing it immediately. No playlist is required.
+    /// </summary>
+    public MusicTrack PlayMusic(Music music, AudioBus? bus = null, string displayName = "", float volume = 1f, float pitch = 1f, bool loop = false)
+    {
+        ThrowIfClosed();
+        MusicTrack track = CreateMusic(music, bus, displayName, volume, pitch, loop);
+        track.Play();
+        return track;
+    }
+
+    internal MusicTrack CreateMusicInternal(Music music, AudioBus bus, string displayName, float volume, float pitch, bool loop)
+    {
+        var track = new MusicTrack(bus, music, displayName, volume, pitch, loop, UnregisterMusic);
+        musicTracks.Add(track);
+        return track;
+    }
+
+    #endregion
+
+    #region Playlist
+
+    /// <summary>
+    /// Creates a new playlist routed through <see cref="Master"/>.
+    /// </summary>
+    public Playlist CreatePlaylist(string name, params Music[] songs)
+    {
+        ThrowIfClosed();
+        return CreatePlaylist(name, null, songs);
+    }
+
+    /// <summary>
+    /// Creates a new playlist routed through the specified bus.
+    /// </summary>
+    public Playlist CreatePlaylist(string name, AudioBus? bus, params Music[] songs)
+    {
+        ThrowIfClosed();
+        AudioBus target = ResolveBus(bus);
+        var playlist = new Playlist(this, name, target, songs);
+        playlists.Add(playlist);
+        return playlist;
+    }
+
+    #endregion
+
+    #region Internal
+
+    internal void UnregisterSfx(SfxHandle handle) => sfxHandles.Remove(handle);
+
+    internal void UnregisterMusic(MusicTrack track) => musicTracks.Remove(track);
+
+    internal void UnregisterPlaylist(Playlist playlist) => playlists.Remove(playlist);
+
+    private AudioBus ResolveBus(AudioBus? bus)
+    {
+        if (bus == null) return Master;
+        if (!ownedBuses.Contains(bus))
+        {
+            throw new ArgumentException("The bus does not belong to this AudioDevice.", nameof(bus));
+        }
+        return bus;
+    }
+
+    private void ThrowIfClosed()
+    {
+        if (IsClosed) throw new ObjectDisposedException(nameof(AudioDevice));
+    }
+
+    #endregion
 }
